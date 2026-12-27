@@ -1,0 +1,701 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { AddressInfo } from 'node:net';
+import { createAuthenticator } from './auth';
+import { ProxyConfig } from './config';
+import { DnsResolver } from './dns';
+import { classifyIp, normalizeClientIp } from './ip';
+import { evaluateDestinationPolicy, parseConnectAuthority } from './policy';
+import { RateLimiter } from './ratelimit';
+import { MAX_SNI_INSPECT_BYTES, parseClientHello } from './sni';
+import { createLogger, Logger, MetricsRegistry, TunnelOutcome } from './telemetry';
+
+export interface ProxyDependencies {
+  logger?: Logger;
+  metrics?: MetricsRegistry;
+  resolver?: DnsResolver;
+  rateLimiter?: RateLimiter;
+}
+
+export interface ProxyInstance {
+  readonly server: http.Server | https.Server;
+  readonly metrics: MetricsRegistry;
+  readonly resolver: DnsResolver;
+  readonly rateLimiter: RateLimiter;
+  start(): Promise<AddressInfo>;
+  stop(timeoutMs?: number): Promise<void>;
+  address(): AddressInfo | null;
+}
+
+function writeHttpError(
+  socket: net.Socket,
+  status: number,
+  reason: string,
+  extraHeaders: Record<string, string> = {}
+): void {
+  if (socket.destroyed || !socket.writable) return;
+  let raw = `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n`;
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    raw += `${k}: ${v}\r\n`;
+  }
+  raw += '\r\n';
+  try {
+    socket.once('finish', () => {
+      if (!socket.destroyed) socket.destroy();
+    });
+    socket.end(raw);
+  } catch {
+    socket.destroy();
+  }
+}
+
+/**
+ * Connects to the first reachable IP in a validated list (multi-IP failover).
+ * Always clears connect timers and aborts cleanly if the client drops mid-dial.
+ */
+async function connectWithFailover(
+  ips: string[],
+  port: number,
+  timeoutMs: number,
+  isAborted: () => boolean
+): Promise<{ socket: net.Socket; ip: string }> {
+  let lastError: Error = new Error('no_ips');
+
+  for (const ip of ips) {
+    if (isAborted()) {
+      throw new Error('client_aborted');
+    }
+
+    try {
+      const socket = await new Promise<net.Socket>((resolve, reject) => {
+        const sock = net.connect({ host: ip, port, allowHalfOpen: true });
+        sock.setNoDelay(true);
+
+        const cleanup = () => {
+          clearTimeout(timer);
+          sock.removeListener('connect', onConnect);
+          sock.removeListener('error', onError);
+          sock.removeListener('close', onClose);
+        };
+
+        const onConnect = () => {
+          cleanup();
+          if (isAborted()) {
+            sock.destroy();
+            reject(new Error('client_aborted'));
+            return;
+          }
+          resolve(sock);
+        };
+
+        const onError = (err: Error) => {
+          cleanup();
+          sock.destroy();
+          reject(err);
+        };
+
+        const onClose = () => {
+          cleanup();
+          reject(new Error('upstream_closed_before_connect'));
+        };
+
+        const timer = setTimeout(() => {
+          cleanup();
+          sock.destroy();
+          reject(new Error('connect_timeout'));
+        }, timeoutMs);
+
+        sock.once('connect', onConnect);
+        sock.once('error', onError);
+        sock.once('close', onClose);
+      });
+
+      return { socket, ip };
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (lastError.message === 'client_aborted') throw lastError;
+    }
+  }
+
+  throw lastError;
+}
+
+export function createProxyServer(
+  config: ProxyConfig,
+  deps: ProxyDependencies = {}
+): ProxyInstance {
+  const logger = deps.logger ?? createLogger(config.logLevel);
+  const metrics = deps.metrics ?? new MetricsRegistry();
+  const authenticator = createAuthenticator(config.auth);
+  const resolver =
+    deps.resolver ??
+    new DnsResolver({
+      dohEnabled: config.dohEnabled,
+      dohUrl: config.dohUrl,
+      dohFormat: config.dohFormat,
+      dohTimeoutMs: config.dohTimeoutMs,
+      cacheTtlMs: config.dnsCacheTtlMs,
+      cacheMinTtlMs: config.dnsCacheMinTtlMs,
+      cacheMaxEntries: config.dnsCacheMaxEntries,
+    });
+  const rateLimiter =
+    deps.rateLimiter ??
+    new RateLimiter({
+      maxGlobalConns: config.maxGlobalConns,
+      maxConnsPerClient: config.maxConnsPerClient,
+      maxConnsPerIp: config.maxConnsPerIp,
+      rateLimitPerMin: config.rateLimitPerMin,
+      rateLimitBurst: config.rateLimitBurst,
+    });
+
+  let shuttingDown = false;
+  const activeTunnels = new Set<() => void>();
+
+  const requestHandler = (req: http.IncomingMessage, res: http.ServerResponse) => {
+    if (req.method === 'GET' && req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('ok');
+      return;
+    }
+
+    if (req.method === 'GET' && req.url === '/ready') {
+      if (shuttingDown) {
+        res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('draining');
+      } else {
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('ready');
+      }
+      return;
+    }
+
+    if (config.metricsEnabled && req.method === 'GET' && req.url === '/metrics') {
+      res.writeHead(200, {
+        'content-type': 'text/plain; version=0.0.4; charset=utf-8',
+      });
+      res.end(metrics.toPrometheus());
+      return;
+    }
+
+    res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Method Not Allowed');
+  };
+
+  const server: http.Server | https.Server = config.tls
+    ? https.createServer(
+        {
+          key: fs.readFileSync(config.tls.keyPath),
+          cert: fs.readFileSync(config.tls.certPath),
+        },
+        requestHandler
+      )
+    : http.createServer(requestHandler);
+
+  server.on('clientError', (err: Error, socket) => {
+    logger.debug('client_http_error', { error: err.message });
+    if (socket.writable && !socket.destroyed) {
+      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    } else {
+      socket.destroy();
+    }
+  });
+
+  server.on('connect', async (req: http.IncomingMessage, clientSocket: net.Socket, head: Buffer) => {
+    const id = crypto.randomBytes(6).toString('hex');
+    const startedAt = Date.now();
+    const clientIp = normalizeClientIp(clientSocket.remoteAddress);
+    const rawAuthority = req.url || '';
+
+    // Attach error handler immediately BEFORE any await so early client resets never crash Node
+    let clientGone = false;
+    clientSocket.on('error', (err) => {
+      clientGone = true;
+      logger.debug('client_socket_error', { id, clientIp, error: err.message });
+    });
+    clientSocket.on('close', () => {
+      clientGone = true;
+    });
+
+    const rejectHandshake = (
+      status: number,
+      reasonText: string,
+      outcome: TunnelOutcome,
+      detail: string,
+      extraHeaders: Record<string, string> = {}
+    ) => {
+      metrics.recordOutcome(outcome);
+      logger.info('connect_rejected', {
+        id,
+        clientIp,
+        authority: rawAuthority,
+        status,
+        outcome,
+        detail,
+        durationMs: Date.now() - startedAt,
+      });
+      writeHttpError(clientSocket, status, reasonText, extraHeaders);
+    };
+
+    // 1. Graceful shutdown guard
+    if (shuttingDown) {
+      rejectHandshake(503, 'Service Unavailable', 'draining', 'server_shutting_down');
+      return;
+    }
+
+    // 2. Timing-safe Basic authentication (RFC 7617)
+    if (!authenticator.verify(req)) {
+      rejectHandshake(407, 'Proxy Authentication Required', 'auth_failed', 'invalid_credentials', {
+        'Proxy-Authenticate': 'Basic realm="Secure Web Proxy"',
+      });
+      return;
+    }
+
+    // 3. Strict RFC 9110 §9.3.6 authority-form parsing
+    const parsed = parseConnectAuthority(rawAuthority, config.strictAuthority);
+    if (!parsed) {
+      rejectHandshake(400, 'Bad Request', 'bad_request', 'invalid_authority');
+      return;
+    }
+
+    // 4. Destination ACLs (port allowlist + normalized domain allow/deny)
+    const policy = evaluateDestinationPolicy(parsed, config);
+    if (!policy.allowed) {
+      rejectHandshake(policy.status, 'Forbidden', 'policy_blocked', policy.reason);
+      return;
+    }
+
+    // 5. Resolve host BEFORE connecting (DoH or system DNS) and fail closed on empty/error
+    let resolvedIps: string[];
+    try {
+      const res = await resolver.resolve(parsed.host);
+      resolvedIps = res.ips;
+      metrics.recordDns(
+        res.source === 'cache'
+          ? 'cache_hit'
+          : res.source === 'doh'
+            ? 'doh_ok'
+            : res.source === 'system'
+              ? 'system_ok'
+              : 'literal'
+      );
+    } catch (err) {
+      metrics.recordDns('error');
+      rejectHandshake(
+        502,
+        'Bad Gateway',
+        'dns_failed',
+        err instanceof Error ? err.message : 'dns_error'
+      );
+      return;
+    }
+
+    if (clientGone || clientSocket.destroyed) return;
+
+    // Fail closed: NEVER call net.connect({ host: null })
+    if (resolvedIps.length === 0) {
+      rejectHandshake(502, 'Bad Gateway', 'dns_failed', 'no_records');
+      return;
+    }
+
+    // 6. RFC 6890 SSRF defense: reject if ANY resolved IP is non-globally-reachable
+    for (const ip of resolvedIps) {
+      const check = classifyIp(ip, config.blockPrivate);
+      if (check.blocked) {
+        rejectHandshake(
+          403,
+          'Forbidden',
+          'ssrf_blocked',
+          `${ip}:${check.reason ?? 'blocked_ip'}`
+        );
+        return;
+      }
+    }
+
+    // 7. Layered rate limiting & concurrency caps
+    const primaryIp = resolvedIps[0];
+    const lease = rateLimiter.tryAcquire(clientIp, primaryIp);
+    if (!lease.allowed) {
+      const extra: Record<string, string> = {};
+      if (lease.retryAfterSec !== undefined) {
+        extra['Retry-After'] = String(lease.retryAfterSec);
+      }
+      rejectHandshake(
+        lease.status,
+        lease.status === 429 ? 'Too Many Requests' : 'Service Unavailable',
+        'rate_limited',
+        lease.reason,
+        extra
+      );
+      return;
+    }
+
+    // 8. Dial pinned verified IP(s) with multi-IP failover
+    let upstream: net.Socket;
+    let connectedIp: string;
+    try {
+      const conn = await connectWithFailover(
+        resolvedIps,
+        parsed.port,
+        config.connectTimeoutMs,
+        () => clientGone || clientSocket.destroyed || shuttingDown
+      );
+      upstream = conn.socket;
+      connectedIp = conn.ip;
+    } catch (err) {
+      lease.release();
+      if (!clientGone && !clientSocket.destroyed) {
+        rejectHandshake(
+          502,
+          'Bad Gateway',
+          'upstream_failed',
+          err instanceof Error ? err.message : 'connect_failed'
+        );
+      }
+      return;
+    }
+
+    // 9. Transition cleanly to TUNNELING state
+    // RFC 9110 §9.3.6: 2xx CONNECT response MUST NOT include Content-Length or Transfer-Encoding
+    let bytesC2U = 0;
+    let bytesU2C = 0;
+    let outcome: TunnelOutcome = 'ok';
+    let sniNote: string | undefined;
+    let finalized = false;
+
+    const forceClose = () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      if (!upstream.destroyed) upstream.destroy();
+    };
+
+    activeTunnels.add(forceClose);
+    metrics.incActiveTunnels();
+
+    const finalize = () => {
+      if (finalized) return;
+      finalized = true;
+
+      activeTunnels.delete(forceClose);
+      lease.release();
+      metrics.decActiveTunnels();
+      metrics.recordBytes(bytesC2U, bytesU2C);
+      metrics.recordOutcome(outcome);
+
+      logger.info('tunnel_closed', {
+        id,
+        clientIp,
+        host: parsed.host,
+        port: parsed.port,
+        resolvedIp: connectedIp,
+        outcome,
+        ...(sniNote ? { sni: sniNote } : {}),
+        bytesIn: bytesC2U,
+        bytesOut: bytesU2C,
+        durationMs: Date.now() - startedAt,
+      });
+    };
+
+    try {
+      clientSocket.allowHalfOpen = true;
+      clientSocket.setNoDelay(true);
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    } catch {
+      forceClose();
+      finalize();
+      return;
+    }
+
+    // Once TUNNELING begins, NEVER write HTTP error text into raw TLS bytes
+    upstream.on('error', (err) => {
+      logger.debug('upstream_socket_error', { id, resolvedIp: connectedIp, error: err.message });
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    });
+
+    clientSocket.on('error', () => {
+      if (!upstream.destroyed) upstream.destroy();
+    });
+
+    upstream.setTimeout(config.idleTimeoutMs, () => {
+      logger.debug('upstream_idle_timeout', { id, resolvedIp: connectedIp });
+      forceClose();
+    });
+    clientSocket.setTimeout(config.idleTimeoutMs, () => {
+      logger.debug('client_idle_timeout', { id, clientIp });
+      forceClose();
+    });
+
+    // Track full closure of both sides for clean teardown
+    let clientClosed = false;
+    let upstreamClosed = false;
+
+    clientSocket.on('close', () => {
+      clientClosed = true;
+      if (!upstream.destroyed) upstream.destroy();
+      if (upstreamClosed || upstream.destroyed) finalize();
+    });
+
+    upstream.on('close', (hadError) => {
+      upstreamClosed = true;
+      if (!clientSocket.destroyed) {
+        if (hadError) {
+          clientSocket.destroy();
+        } else {
+          // Flush any remaining buffered bytes to client before closing
+          if (!clientSocket.writableEnded) clientSocket.end();
+          if (clientSocket.writableFinished) {
+            clientSocket.destroy();
+          } else {
+            clientSocket.once('finish', () => {
+              if (!clientSocket.destroyed) clientSocket.destroy();
+            });
+          }
+        }
+      }
+      if (clientClosed || clientSocket.destroyed) finalize();
+    });
+
+    const startRawRelay = (initialClientBytes?: Buffer) => {
+      if (clientSocket.destroyed || upstream.destroyed) {
+        forceClose();
+        return;
+      }
+
+      // Forward any buffered ClientHello or pipelined `head` bytes first
+      if (initialClientBytes && initialClientBytes.length > 0) {
+        bytesC2U += initialClientBytes.length;
+        const ok = upstream.write(initialClientBytes);
+        if (!ok) clientSocket.pause();
+      }
+
+      // Direction 1: Client -> Upstream (explicit backpressure + byte counting)
+      clientSocket.on('data', (chunk: Buffer) => {
+        if (upstream.destroyed || !upstream.writable) return;
+        bytesC2U += chunk.length;
+        if (!upstream.write(chunk)) {
+          clientSocket.pause();
+        }
+      });
+
+      upstream.on('drain', () => {
+        if (!clientSocket.destroyed) clientSocket.resume();
+      });
+
+      // Direction 2: Upstream -> Client (explicit backpressure + byte counting)
+      upstream.on('data', (chunk: Buffer) => {
+        if (clientSocket.destroyed || !clientSocket.writable) return;
+        bytesU2C += chunk.length;
+        if (!clientSocket.write(chunk)) {
+          upstream.pause();
+        }
+      });
+
+      clientSocket.on('drain', () => {
+        if (!upstream.destroyed) upstream.resume();
+      });
+
+      // Clean TCP half-closure: propagate FIN via .end() rather than destroying immediately
+      clientSocket.on('end', () => {
+        if (!upstream.destroyed && upstream.writable) upstream.end();
+      });
+
+      upstream.on('end', () => {
+        if (!clientSocket.destroyed && clientSocket.writable) clientSocket.end();
+      });
+    };
+
+    // 10. Optional passive TLS ClientHello SNI + ECH inspection (domains only)
+    if (config.sniMode !== 'off' && !parsed.isIpLiteral) {
+      let buffered: Buffer = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+      let sniDone = false;
+
+      const sniTimer = setTimeout(() => {
+        if (sniDone) return;
+        sniDone = true;
+        clientSocket.removeListener('data', onInspectData);
+        clientSocket.removeListener('end', onInspectEnd);
+        sniNote = 'timeout';
+        if (config.sniMode === 'enforce') {
+          outcome = 'sni_blocked';
+          metrics.recordSni('non_tls');
+          forceClose();
+        } else {
+          startRawRelay(buffered);
+        }
+      }, config.sniTimeoutMs);
+
+      const finishInspection = (allow: boolean) => {
+        if (sniDone) return;
+        sniDone = true;
+        clearTimeout(sniTimer);
+        clientSocket.removeListener('data', onInspectData);
+        clientSocket.removeListener('end', onInspectEnd);
+        if (allow) {
+          startRawRelay(buffered);
+        } else {
+          outcome = 'sni_blocked';
+          forceClose();
+        }
+      };
+
+      const evaluateBuffer = () => {
+        const res = parseClientHello(buffered);
+        if (res.status === 'need_more') return;
+
+        if (res.status === 'not_tls' || res.status === 'too_large') {
+          metrics.recordSni('non_tls');
+          sniNote = res.status;
+          finishInspection(config.sniMode !== 'enforce');
+          return;
+        }
+
+        // Valid TLS ClientHello parsed
+        if (res.hasEch) {
+          if (config.echPolicy === 'reject') {
+            metrics.recordSni('ech_rejected');
+            sniNote = `ech_rejected(outer=${res.sni ?? 'none'})`;
+            finishInspection(config.sniMode !== 'enforce');
+            return;
+          }
+          metrics.recordSni('ech_allowed');
+          sniNote = `ech(outer=${res.sni ?? 'none'})`;
+          if (config.echPolicy === 'warn') {
+            logger.info('sni_ech_detected', {
+              id,
+              host: parsed.host,
+              outerSni: res.sni,
+            });
+          }
+          finishInspection(true);
+          return;
+        }
+
+        if (res.sni === null) {
+          metrics.recordSni('missing');
+          sniNote = 'missing';
+          finishInspection(config.sniMode !== 'enforce');
+          return;
+        }
+
+        if (res.sni === parsed.host) {
+          metrics.recordSni('match');
+          sniNote = 'match';
+          finishInspection(true);
+          return;
+        }
+
+        // SNI does not match CONNECT authority (potential domain fronting)
+        metrics.recordSni('mismatch');
+        sniNote = `mismatch(${res.sni})`;
+        logger.info('sni_mismatch', {
+          id,
+          clientIp,
+          connectHost: parsed.host,
+          sniHost: res.sni,
+          action: config.sniMode === 'enforce' ? 'blocked' : 'warned',
+        });
+        finishInspection(config.sniMode !== 'enforce');
+      };
+
+      const onInspectData = (chunk: Buffer) => {
+        if (sniDone) return;
+        if (buffered.length + chunk.length > MAX_SNI_INSPECT_BYTES) {
+          metrics.recordSni('non_tls');
+          sniNote = 'too_large';
+          buffered = Buffer.concat([buffered, chunk]);
+          finishInspection(config.sniMode !== 'enforce');
+          return;
+        }
+        buffered = buffered.length === 0 ? chunk : Buffer.concat([buffered, chunk]);
+        evaluateBuffer();
+      };
+
+      const onInspectEnd = () => {
+        if (sniDone) return;
+        finishInspection(false);
+      };
+
+      clientSocket.on('data', onInspectData);
+      clientSocket.on('end', onInspectEnd);
+      upstream.once('close', () => clearTimeout(sniTimer));
+      clientSocket.once('close', () => clearTimeout(sniTimer));
+
+      if (buffered.length > 0) {
+        evaluateBuffer();
+      }
+      return;
+    }
+
+    startRawRelay(head && head.length > 0 ? head : undefined);
+  });
+
+  return {
+    server,
+    metrics,
+    resolver,
+    rateLimiter,
+
+    start(): Promise<AddressInfo> {
+      return new Promise((resolve, reject) => {
+        const onError = (err: Error) => reject(err);
+        server.once('error', onError);
+        server.listen(config.port, config.host, () => {
+          server.removeListener('error', onError);
+          const addr = server.address() as AddressInfo;
+          logger.info('proxy_started', {
+            scheme: config.tls ? 'https' : 'http',
+            host: addr.address,
+            port: addr.port,
+            tls: Boolean(config.tls),
+            auth: authenticator.required,
+            doh: config.dohEnabled ? config.dohFormat : 'system',
+            blockPrivate: config.blockPrivate,
+            allowedPorts:
+              config.allowedPorts === 'all' ? '*' : Array.from(config.allowedPorts),
+            sniMode: config.sniMode,
+            echPolicy: config.echPolicy,
+          });
+          resolve(addr);
+        });
+      });
+    },
+
+    async stop(timeoutMs = config.shutdownTimeoutMs): Promise<void> {
+      if (shuttingDown) return;
+      shuttingDown = true;
+
+      logger.info('proxy_shutting_down', { activeTunnels: activeTunnels.size });
+
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(forceTimer);
+          resolve();
+        };
+
+        const forceTimer = setTimeout(() => {
+          for (const closeTunnel of Array.from(activeTunnels)) {
+            closeTunnel();
+          }
+          done();
+        }, timeoutMs);
+
+        server.close(() => done());
+
+        // If no tunnels are active, close idle keep-alive sockets immediately
+        if (activeTunnels.size === 0 && typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
+      });
+    },
+
+    address(): AddressInfo | null {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') return null;
+      return addr;
+    },
+  };
+}

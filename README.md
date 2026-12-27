@@ -1,51 +1,56 @@
 # Secure Web Proxy
 
-An HTTPS forward proxy built from scratch in TypeScript because reading RFCs sounded easier than installing a real proxy. It covers HTTP CONNECT tunneling, optional client-to-proxy TLS, Basic auth, DNS-over-HTTPS, private IP blocking, and per-IP rate limiting.
+An SSRF-hardened HTTPS `CONNECT` egress proxy written in TypeScript using Node.js built-ins and `dotenv`. It works like a small, single-process version of Stripe's Smokescreen: route untrusted outbound requests through one choke point so they cannot hit localhost, your LAN, or cloud metadata APIs.
 
-See [SETUP.md](SETUP.md) to run and test it locally, and [DOCS.md](DOCS.md) for the protocol breakdown.
+- Local setup, Docker sandbox, and curl checks: [SETUP.md](SETUP.md)
+- Self-hosting on a VPS (Let's Encrypt, firewall, Docker/systemd): [DEPLOY.md](DEPLOY.md)
+- Architecture, RFC details, and threat model: [DOCS.md](DOCS.md)
 
-## Why this exists
+## Purpose and scope
 
-To see how an HTTPS proxy works without hiding behind nginx or Squid. Client traffic uses TLS to the proxy and TLS again to the destination, DNS lookups go over HTTPS instead of leaking in plaintext, private IPs get blocked to stop SSRF, and requests require auth before going anywhere.
+Validating URLs inside app code is a reliable way to lose an SSRF bug bounty. String filters miss `::ffff:127.0.0.1`, `0x7f000001`, trailing dots like `blocked.com.`, and DNS rebinding. Moving outbound checks into a dedicated `CONNECT` proxy keeps the rules in one place, resolves DNS before dialing, pins the verified IP, and leaves end-to-end TLS alone.
+
+Where this actually fits:
+
+- A lightweight egress sidecar for small or medium backend services (webhooks, link previewers, scrapers)
+- A local sandbox for AI agents or crawlers so they can reach the public web without touching your local databases, dev servers, or home router
+- A personal self-hosted HTTPS proxy on a VPS if you follow [DEPLOY.md](DEPLOY.md)
+- A readable TypeScript codebase showing how `CONNECT`, RFC 6890 SSRF blocking, RFC 8484 DoH, and passive SNI/ECH parsing work without heavy frameworks
+
+Where it stops:
+
+- Single-process Node.js. Do not put it in charge of 100k req/s instead of Envoy, Squid, or Smokescreen.
+- `CONNECT` tunnels only. Plain HTTP proxying (`GET http://...`) gets `405`.
+- No TLS decryption or MITM content inspection.
+- No distributed cache or rate-limit state; everything lives in process memory.
+- Not a VPN, and running it on `127.0.0.1` does not hide your IP.
+- No L3/L4 DDoS protection. Put a real firewall in front of it if you expose a port publicly.
 
 ## What it does
 
-- HTTP CONNECT tunneling (RFC 7231)
-- Optional TLS between client and proxy
-- Basic auth (RFC 7617)
-- DNS-over-HTTPS with 60s caching via Cloudflare's JSON API
-- Private IP blocking (RFC 1918, loopback, link-local, multicast, and reserved ranges)
-- Per-destination IP connection rate limiting
-- Configurable connect and idle timeouts
+- Enforces a strict RFC 9110 `CONNECT` state machine (explicit `host:port` authority, port allowlist defaulting to `443`, no framing headers on `200`, never writes `502` into an already-open TLS stream)
+- Parses IPv4 and IPv6 numerically against the RFC 6890 / IANA special-purpose ranges, blocking private networks, loopback, AWS/GCP/Azure/Alibaba metadata ranges, IPv4-mapped IPv6, expanded loopback, NAT64, 6to4, Teredo, zone IDs, and obfuscated IPv4 literals
+- Speaks RFC 8484 binary wire-format DoH (`application/dns-message`), with legacy JSON and system DNS fallbacks, parallel `A`/`AAAA` lookups, a bounded TTL-respecting LRU cache, and multi-IP failover
+- Fails closed on DNS errors or empty answers and rejects the whole request if any returned IP is non-global
+- Optionally peeks at the TLS `ClientHello` SNI (`0x0000`) to catch domain fronting, handling TCP-fragmented post-quantum handshakes and Encrypted ClientHello (`0xfe0d`) without decrypting traffic
+- Checks Basic auth in constant time using SHA-256 digests and `crypto.timingSafeEqual`
+- Caps traffic with a global tunnel limit, per-client concurrency limit, per-client token bucket, and optional per-destination IP cap
+- Supports TCP half-closure, explicit backpressure, idle timeouts, graceful `SIGINT`/`SIGTERM` draining, NDJSON access logs, and Prometheus `/metrics`
 
-## How it works
+## How a request flows
 
-1. The client sends `CONNECT example.com:443`. Once auth passes, the proxy opens a TCP connection to the destination, replies `200 Connection Established`, and pipes bytes blindly in both directions. End-to-end TLS stays intact because the proxy has no business reading your traffic.
-2. Hostnames resolve over HTTPS using Cloudflare's JSON API. It skips RFC 8484 wire format because JSON is simpler and this is a learning repo. Results stay cached in memory for 60s.
-3. After resolution, the proxy checks the IP against RFC 1918, loopback, link-local, multicast, and reserved ranges. Hit one and you get a `403`.
-4. The proxy counts active connections per destination IP. Go over the cap and you get a `429`.
-5. Upstream connections time out after 10s. Idle tunnels get closed after 120s of silence.
+1. Auth and rate limits run first. Bad credentials get `407`; floods get `429` or `503`.
+2. The authority parser requires `host:port`, strips a single trailing dot, rejects obfuscated IPs and userinfo tricks (`good.com@127.0.0.1`), and checks `ALLOWED_PORTS` plus `ALLOW_DOMAINS`/`DENY_DOMAINS`.
+3. The resolver queries `A` and `AAAA` in parallel over RFC 8484 DoH (or system DNS when `DOH_ENABLED=0`). Failed or empty lookups return `502`.
+4. Every returned IP is checked numerically against RFC 6890. If any IP is non-global, the request gets `403`.
+5. The proxy dials the verified IP directly (failing over across verified IPs if the first refuses), replies `200 Connection Established`, optionally inspects the TLS `ClientHello` SNI, and relays bytes with backpressure until both sides close.
 
-## What it doesn't do
+## Security reminders
 
-Do not run this in production unless you want to learn incident response next.
+- Default bind is `HOST=127.0.0.1`. Read [DEPLOY.md](DEPLOY.md) before changing it to `0.0.0.0`.
+- Basic auth is Base64 encoding, not encryption. Use TLS (`PROXY_TLS_CERT` and `PROXY_TLS_KEY`) whenever traffic crosses an untrusted network.
+- Set `METRICS_ENABLED=0` if you expose the proxy publicly so strangers cannot scrape `/metrics`.
 
-- No plain HTTP proxy support; it only handles `CONNECT` for HTTPS tunneling
-- No SNI inspection or filtering
-- No logging or metrics (if something breaks, good luck)
-- Single-process only, no clustering
-- In-memory state only, so restarting wipes the DNS cache and connection counts
-- No monitoring, graceful shutdown, or error recovery
+## License
 
-## Security warnings
-
-- It binds to `HOST=127.0.0.1` by default for a reason. Do not expose it to the internet without hardening it first.
-- Self-signed certs are for local dev only. Let's Encrypt ("Step 6") was never implemented, so sort out real certificates if you ignore the warning above.
-- Basic auth sends credentials in Base64, which is encoding, not encryption. Use it over TLS or stop pretending it is secure.
-- No request logging means no audit trail.
-
-## License and credits
-
-Licensed under the MIT License. See [LICENSE](LICENSE).
-
-Built for learning using Node.js built-ins (`http`, `https`, `net`), `dotenv` for config, and TypeScript.
+MIT License. See [LICENSE](LICENSE).
