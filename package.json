@@ -1,17 +1,31 @@
 {
   "name": "secure-web-proxy",
-  "version": "1.0.0",
-  "description": "Learning project: secure HTTPS forward proxy (built step-by-step).",
-  "main": "dist/app.js",
-  "scripts": {
-    "smoke": "bash scripts/smoke.sh",
-    "dev": "tsx watch src/app.ts",
-    "dev:https": "PORT=8443 tsx watch src/app.ts",
-    "build": "tsc",
-    "start": "node dist/app.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+  "version": "2.0.0",
+  "description": "SSRF-hardened HTTPS CONNECT egress proxy in TypeScript with RFC 6890 IP filtering, RFC 8484 binary DoH, passive TLS SNI/ECH inspection, and Prometheus telemetry.",
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=20.0.0"
   },
-  "keywords": ["proxy", "https", "connect", "learning"],
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "test": "node --import tsx --test test/unit.test.ts test/integration.test.ts",
+    "smoke": "bash scripts/smoke.sh"
+  },
+  "keywords": [
+    "proxy",
+    "https",
+    "connect",
+    "ssrf",
+    "egress-proxy",
+    "doh",
+    "rfc8484",
+    "rfc6890",
+    "sni",
+    "typescript"
+  ],
   "author": "Wyndale",
   "license": "MIT",
   "dependencies": {

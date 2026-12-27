@@ -1,181 +1,132 @@
-# Technical Documentation
+# Technical documentation
+
+## Scope and intended scale
+
+This proxy is a single-process Node.js egress gateway designed for small to medium workloads: an SSRF sidecar beside a backend service, a local sandbox for scrapers or AI agents, a personal VPS HTTPS proxy, or a self-contained protocol reference. For high-throughput multi-core fleets, mTLS client certificates, or HTTP/2 and HTTP/3 `CONNECT` support, use Go or C++ proxies such as Stripe Smokescreen, Envoy, Squid, or Caddy `forwardproxy`.
 
 ## Architecture
 
-```
-[Client] --TLS--> [Proxy:8443] --DoH--> [Cloudflare DNS]
-                      |
-                      +--TCP--> [example.com:443]
-                               (TLS client↔destination, proxy doesn't see plaintext)
-```
-
-## HTTP CONNECT Method
-
-RFC 7231 defines CONNECT for tunneling. Client sends:
-
-```http
-CONNECT example.com:443 HTTP/1.1
-Host: example.com:443
-Proxy-Authorization: Basic bXl1c2VyOm15cGFzc3dvcmQ=
+```text
+[Client / App] --TLS--> [Proxy (CONNECT)] --RFC 8484 DoH--> [DoH Resolver]
+                               │
+                               ├─ Auth (RFC 7617, SHA-256 timingSafeEqual)
+                               ├─ Authority parser (RFC 9110 §9.3.6) + Port/Domain ACL
+                               ├─ Numeric RFC 6890 IPv4/IPv6 SSRF guard (validate-all)
+                               ├─ Layered limits (global + per-client bucket/concurrency)
+                               ├─ Pinned-IP dialer with multi-IP failover
+                               ├─ Optional passive TLS ClientHello SNI + ECH inspector
+                               │
+                               └──TCP (pinned IP)──> [Destination:443]
+                                  (end-to-end TLS remains untouched)
 ```
 
-Proxy validates auth, resolves IP via DoH, checks blocklist, replies:
+## Module layout
 
-```http
-HTTP/1.1 200 Connection Established
-Proxy-Agent: swp-step4
+```text
+src/
+├── index.ts      CLI entrypoint + SIGINT/SIGTERM graceful drain
+├── config.ts     Strict fail-fast env parser and validation
+├── ip.ts         Numeric IPv4/IPv6 parser + full RFC 6890 CIDR classifier
+├── policy.ts     RFC 9110 authority-form parser + normalized domain/port ACLs
+├── auth.ts       Timing-safe RFC 7617 Basic proxy authentication
+├── dns.ts        RFC 1035/8484 binary DoH codec, JSON fallback, system DNS, LRU TTL cache
+├── sni.ts        Passive TLS ClientHello SNI & ECH (0xfe0d) parser (fragmentation-safe)
+├── ratelimit.ts  Global cap, per-client token bucket & concurrency, idempotent leases
+├── telemetry.ts  NDJSON structured logger + Prometheus text exposition registry
+└── proxy.ts      HTTP/HTTPS server, CONNECT state machine, half-close backpressure relay
 ```
 
-From this point, proxy pipes bytes bidirectionally (client ↔ destination). The client then starts TLS handshake with destination *through* the tunnel.
+## Protocol and security design
 
-## DNS-over-HTTPS (DoH)
+### 1. RFC 9110 §9.3.6 `CONNECT` state machine
 
-Uses Cloudflare's JSON API (simpler than RFC 8484 wire format):
+With `STRICT_AUTHORITY=1`, the parser requires explicit `host:port` authority-form targets and rejects userinfo (`trusted.com@127.0.0.1`), paths, backslashes, whitespace, out-of-range IPv6 ports, and obfuscated IPv4 literals (`2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`).
 
-```http
-GET /dns-query?name=example.com&type=A HTTP/1.1
-Host: cloudflare-dns.com
-Accept: application/dns-json
+Successful tunnel handshakes write `HTTP/1.1 200 Connection Established\r\n\r\n` with no `Content-Length` or `Transfer-Encoding` headers. After writing `200`, the handler never injects HTTP error text (such as `502 Bad Gateway`) into the encrypted byte stream. Error listeners attach to `clientSocket` before any `await`, so early client disconnects during DNS lookup cannot crash the process.
+
+### 2. RFC 6890 SSRF defense and IP pinning
+
+IPs are parsed into unsigned 32-bit integers (IPv4) or 128-bit `BigInt` values (IPv6) instead of matched with string prefixes. IPv6 zone identifiers (`%eth0`) are rejected.
+
+- Blocked IPv4 ranges: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (CGNAT, including Alibaba IMDS `100.100.100.200`), `127.0.0.0/8`, `169.254.0.0/16` (AWS/GCP/Azure IMDS `169.254.169.254`), `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4`.
+- Blocked IPv6 ranges: `::/96` (`::/128`, `::1/128`, deprecated IPv4-compat), `::ffff:0:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48` (NAT64), `100::/64`, `2001::/23` (IETF protocol assignments and Teredo), `2001:db8::/32`, `2002::/16` (6to4), `fc00::/7` (ULA, including AWS IPv6 IMDS `fd00:ec2::254`), `fe80::/10`, `fec0::/10`, `ff00::/8`.
+- IPv4-mapped IPv6 (`::ffff:0:0/96`): the embedded 32-bit IPv4 address is unwrapped and tested against the IPv4 rules (`::ffff:127.0.0.1` and `::ffff:169.254.169.254` are blocked; `::ffff:1.1.1.1` is allowed).
+
+DNS resolution always fails closed: empty or failed lookups return `502 Bad Gateway` and never fall through to `net.connect({ host: null })`. When `DOH_ENABLED=0`, hostnames still resolve through `dns.promises.lookup(..., { all: true })` before dialing. If any returned IP for a host is blocked, the whole request returns `403`. The dialer then connects directly to the validated IP (failing over across validated IPs if the first refuses), preventing DNS rebinding TOCTOU.
+
+### 3. RFC 8484 binary DoH and LRU cache
+
+`src/dns.ts` includes a zero-dependency RFC 1035 binary encoder and decoder (`POST` with `Content-Type: application/dns-message` and DNS transaction ID `0` per RFC 8484 §4.1), so it works with any compliant DoH resolver (Cloudflare, Quad9, Google, NextDNS, or a local resolver). Legacy `application/dns-json` remains available via `DOH_FORMAT=json`.
+
+`A` and `AAAA` queries run concurrently with `Promise.allSettled`. Valid answers sit in a bounded LRU map (`DNS_CACHE_MAX_ENTRIES`) using each record's DNS TTL clamped to `[DNS_CACHE_MIN_TTL_MS, DNS_CACHE_TTL_MS]`.
+
+### 4. Passive TLS `ClientHello` SNI and ECH inspection
+
+When `SNI_MODE` is `warn` or `enforce` for domain targets:
+
+- Initial client bytes (including any pipelined `head`) buffer up to `16 KB + 5` bytes across TCP segments and multi-record TLS handshakes, covering large post-quantum hybrid `ClientHello` packets (`X25519MLKEM768`).
+- The parser extracts extension `0x0000` (`server_name`) and detects extension `0xfe0d` (`encrypted_client_hello`).
+- If `ECH` is present, `ECH_POLICY` (`allow`, `warn`, or `reject`) decides what happens instead of rejecting the CDN's generic outer SNI by mistake.
+- When allowed, the exact original buffered bytes go straight to upstream before switching to the raw relay.
+
+### 5. Relay lifecycle, half-closure, and rate limiting
+
+The relay manages backpressure explicitly with `.pause()` and `.resume()`, enables `allowHalfOpen` on established tunnel sockets, and propagates `'end'` via `.end()` so one-sided upload closes do not truncate trailing responses.
+
+Traffic caps combine `MAX_GLOBAL_CONNS` (`503`), a per-client token bucket (`RATE_LIMIT_PER_MIN` and `RATE_LIMIT_BURST`, returning `429` with `Retry-After`), `MAX_CONNS_PER_CLIENT` (`429`), and optional `MAX_CONNS_PER_IP` (`429`). Each acquired lease returns an idempotent `release()` function so duplicate close events cannot corrupt active counts.
+
+On `SIGINT` or `SIGTERM`, `/ready` returns `503`, new `CONNECT` requests receive `503`, idle keep-alive connections close right away, and active tunnels get up to `SHUTDOWN_TIMEOUT_MS` to finish.
+
+## Threat model
+
+| Threat | Status | Mechanism |
+|---|---|---|
+| SSRF to localhost / RFC 1918 / Cloud IMDS | Mitigated | Numeric RFC 6890 IPv4+IPv6 filter, validate-all, fail-closed DNS |
+| IPv6 / alternate IPv4 filter bypasses | Mitigated | 128-bit IPv6 parsing, `::ffff:` unwrap, rejection of hex/octal/dword/shorthand IPv4 |
+| DNS rebinding (TOCTOU) | Mitigated | Resolve once, validate all, connect directly to pinned IP |
+| Domain ACL trailing-dot / wildcard bypass | Mitigated | Hostname normalization (lowercase, strip single trailing dot) and safe suffix match |
+| Arbitrary port tunneling (SSH/SMTP/Redis) | Mitigated | Default `ALLOWED_PORTS=443` |
+| Classic domain fronting (`CONNECT` != SNI) | Mitigated | `SNI_MODE=enforce` passive ClientHello check |
+| Basic auth timing side-channel | Mitigated | SHA-256 digest comparison via `crypto.timingSafeEqual` |
+| Socket/FD exhaustion & connection storms | Mitigated | Global cap, per-client concurrency, token bucket, and connect/idle timeouts |
+| ECH domain hiding (encrypted inner SNI) | Partial | Detected via `0xfe0d`; set `ECH_POLICY=reject` if policy requires |
+| Plaintext content / malware inspection | Out of scope | End-to-end TLS is never decrypted |
+| Anonymity / traffic analysis resistance | Out of scope | Single-hop proxy; use Tor or a VPN for anonymity |
+| Volumetric L3/L4 DDoS | Out of scope | Put a network firewall or cloud WAF ahead of the proxy |
+
+## HTTP endpoints and status codes
+
+- `GET /health`: `200 ok` (liveness probe)
+- `GET /ready`: `200 ready` or `503 draining` (readiness probe)
+- `GET /metrics`: Prometheus exposition format (`METRICS_ENABLED=1`)
+- Other non-`CONNECT` requests: `405 Method Not Allowed`
+
+`CONNECT` error responses:
+
+- `400 Bad Request`: malformed authority-form target or obfuscated IP literal
+- `403 Forbidden`: disallowed port, denied domain, or RFC 6890 blocked IP
+- `407 Proxy Authentication Required`: missing or invalid `Proxy-Authorization`
+- `429 Too Many Requests`: per-client token bucket or per-client/per-IP concurrency limit hit
+- `502 Bad Gateway`: DNS failure, empty DNS answer, or upstream connect failure/timeout
+- `503 Service Unavailable`: global connection cap reached or server draining
+
+## Prometheus metrics
+
+| Metric | Type | Labels |
+|---|---|---|
+| `swp_tunnels_active` | gauge | — |
+| `swp_tunnels_total` | counter | `outcome` (`ok`, `auth_failed`, `bad_request`, `policy_blocked`, `ssrf_blocked`, `rate_limited`, `sni_blocked`, `dns_failed`, `upstream_failed`, `draining`) |
+| `swp_bytes_transferred_total` | counter | `direction` (`client_to_upstream`, `upstream_to_client`) |
+| `swp_dns_lookups_total` | counter | `result` (`literal`, `cache_hit`, `doh_ok`, `system_ok`, `error`) |
+| `swp_sni_inspections_total` | counter | `result` (`match`, `mismatch`, `ech_allowed`, `ech_rejected`, `non_tls`, `missing`) |
+| `swp_uptime_seconds` | gauge | — |
+
+## Testing
+
+```bash
+npm run typecheck   # strict TypeScript check
+npm test            # offline unit + end-to-end integration tests (node:test)
+npm run build       # compile to dist/
 ```
 
-Response:
-```json
-{
-  "Status": 0,
-  "Answer": [
-    {"name": "example.com", "type": 1, "data": "93.184.216.34"}
-  ]
-}
-```
-
-We query both A (IPv4) and AAAA (IPv6), prefer IPv4, cache results for 60s.
-
-## Private IP Detection
-
-Blocks:
-- **10.0.0.0/8** (RFC 1918)
-- **172.16.0.0/12** (RFC 1918)
-- **192.168.0.0/16** (RFC 1918)
-- **127.0.0.0/8** (loopback)
-- **169.254.0.0/16** (link-local)
-- **100.64.0.0/10** (CGNAT, RFC 6598)
-- **224.0.0.0/4** (multicast)
-- **240.0.0.0/4** (reserved)
-- **fc00::/7** (IPv6 ULA)
-- **fe80::/10** (IPv6 link-local)
-- **ff00::/8** (IPv6 multicast)
-- **::1**, **::** (loopback/unspecified)
-
-Prevents SSRF attacks (e.g., `CONNECT 169.254.169.254:80` to access cloud metadata APIs).
-
-## Rate Limiting
-
-Tracks active connections per destination IP. Example:
-
-- Client A → example.com (93.184.216.34): count = 1
-- Client B → example.com: count = 2
-- ...50th connection to 93.184.216.34: allowed
-- 51st connection: → 429 Too Many Requests
-
-Released when upstream/client socket closes.
-
-## Timeouts
-
-1. **CONNECT_TIMEOUT_MS (10s)**: max time for `net.connect()` to succeed. Prevents hanging on unreachable hosts.
-
-2. **IDLE_TIMEOUT_MS (120s)**: if no data flows in either direction for 120s, destroy both sockets. Prevents zombie connections.
-
-## Basic Authentication
-
-RFC 7617. Client sends `Proxy-Authorization: Basic <base64(user:pass)>`. Proxy decodes, compares with `PROXY_USER`/`PROXY_PASS`. Returns 407 if missing/wrong:
-
-```http
-HTTP/1.1 407 Proxy Authentication Required
-Proxy-Authenticate: Basic realm="Secure Web Proxy"
-```
-
-**Security note**: Basic auth is cleartext (Base64 ≠ encryption). Always use over TLS (HTTPS proxy mode).
-
-## Error Codes
-
-- **400 Bad Request**: malformed CONNECT authority (e.g., `CONNECT :80`)
-- **403 Forbidden**: destination IP is private/blocked
-- **407 Proxy Authentication Required**: missing/invalid `Proxy-Authorization`
-- **429 Too Many Requests**: rate-limit exceeded for destination IP
-- **502 Bad Gateway**: upstream connection failed (timeout, refused, etc.)
-
-## Code Structure
-
-```
-src/app.ts
-├── Config loading (dotenv)
-├── Helper functions
-│   ├── parseHostPort() - parses "host:port" from CONNECT
-│   ├── isPrivateIPv4/6() - RFC checks
-│   ├── dohQuery() - HTTPS to Cloudflare DNS
-│   ├── resolveHost() - DoH + caching
-│   └── isAuthorized() - Basic auth validation
-├── HTTP/HTTPS server
-│   └── /health endpoint
-└── CONNECT handler
-    ├── Auth check → 407
-    ├── Parse authority → 400
-    ├── DoH resolve → cache
-    ├── Private IP check → 403
-    ├── Rate-limit check → 429
-    ├── Establish upstream TCP
-    ├── Reply 200 Connection Established
-    └── Bidirectional pipe (client ↔ upstream)
-```
-
-## Environment Variables
-
-| Var | Default | Description |
-|-----|---------|-------------|
-| `HOST` | `127.0.0.1` | Bind address |
-| `PORT` | `8080` or `8443` | Listen port (8443 if TLS enabled) |
-| `PROXY_TLS_CERT` | - | Path to PEM cert (enables TLS) |
-| `PROXY_TLS_KEY` | - | Path to PEM key (enables TLS) |
-| `PROXY_USER` | - | Basic auth username (enables auth) |
-| `PROXY_PASS` | - | Basic auth password (enables auth) |
-| `DOH_ENABLED` | `1` | Enable DoH (0=system DNS) |
-| `DOH_URL` | `https://cloudflare-dns.com/dns-query` | DoH endpoint |
-| `DOH_TIMEOUT_MS` | `3000` | DoH request timeout |
-| `DNS_CACHE_TTL_MS` | `60000` | Cache TTL |
-| `BLOCK_PRIVATE` | `1` | Block private IPs (0=allow) |
-| `CONNECT_TIMEOUT_MS` | `10000` | Upstream connect timeout |
-| `IDLE_TIMEOUT_MS` | `120000` | Idle timeout |
-| `MAX_CONNS_PER_IP` | `50` | Per-IP connection cap |
-
-## Testing Checklist
-
-- [ ] Health endpoint returns 200
-- [ ] CONNECT without auth → 407
-- [ ] CONNECT with wrong auth → 407
-- [ ] CONNECT with valid auth to example.com → 200 + tunnel works
-- [ ] CONNECT to 127.0.0.1 → 403 (private IP blocked)
-- [ ] CONNECT to 10.0.0.1 → 403
-- [ ] CONNECT to 192.168.1.1 → 403
-- [ ] 60 parallel connections to same IP → some get 429
-- [ ] Idle tunnel for 120s → auto-closed
-- [ ] DoH cache hit (2nd request to same domain is instant)
-
-## Performance Notes
-
-- Single-threaded (Node.js event loop)
-- In-memory DNS cache (lost on restart)
-- In-memory connection counts (lost on restart)
-- No connection pooling (each CONNECT = new TCP socket)
-- Typical throughput: ~1000 req/s on modern hardware (limited by DoH latency on cache miss)
-
-## Production Hardening (Not Implemented)
-
-- Persistent cache (Redis)
-- Structured logging (JSON, correlationId per request)
-- Metrics (Prometheus: active_connections, request_rate, error_rate, doh_latency)
-- Graceful shutdown (drain connections before exit)
-- Health checks (liveness, readiness)
-- Let's Encrypt automation (certbot or ACME client)
-- Firewall rules (iptables/nftables to restrict access)
-- DoS protection (global rate-limit, connection limits)
-- Multi-process (cluster mode or PM2)
+All automated tests run offline against local mock TCP targets and a local mock RFC 8484 binary DoH server (`port 0`), requiring no external network access.
