@@ -6,13 +6,16 @@ export interface Authenticator {
   verify(req: http.IncomingMessage): boolean;
 }
 
+const MAX_AUTH_HEADER_BYTES = 4096;
+
 function sha256(value: string): Buffer {
   return crypto.createHash('sha256').update(value, 'utf8').digest();
 }
 
 /**
  * Timing-safe RFC 7617 Basic proxy authentication.
- * Compares SHA-256 digests so credential lengths are never leaked via timing.
+ * Caps header size before Base64 decoding/hashing and compares SHA-256 digests
+ * so credential lengths are never leaked via timing.
  */
 export function createAuthenticator(
   credentials: { user: string; pass: string } | null
@@ -32,12 +35,14 @@ export function createAuthenticator(
     verify(req: http.IncomingMessage): boolean {
       const hdr = req.headers['proxy-authorization'];
       if (!hdr || Array.isArray(hdr)) return false;
+      if (hdr.length > MAX_AUTH_HEADER_BYTES) return false;
 
       const trimmed = hdr.trim();
-      if (!/^basic\s+/i.test(trimmed)) return false;
+      const match = /^basic[ \t]+([A-Za-z0-9+/]+={0,2})$/i.exec(trimmed);
+      if (!match) return false;
 
-      const encoded = trimmed.slice(trimmed.indexOf(' ') + 1).trim();
-      if (!encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return false;
+      const encoded = match[1];
+      if (encoded.length % 4 !== 0) return false;
 
       const decoded = Buffer.from(encoded, 'base64').toString('utf8');
       const sep = decoded.indexOf(':');

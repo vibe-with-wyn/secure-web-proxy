@@ -2,6 +2,7 @@
 export function buildClientHelloRecord(options: {
   sni?: string;
   includeEch?: boolean;
+  includeMalformedEch?: boolean;
   paddingBytes?: number;
 }): Buffer {
   const extensions: Buffer[] = [];
@@ -25,11 +26,39 @@ export function buildClientHelloRecord(options: {
   }
 
   if (options.includeEch) {
-    const payload = Buffer.from([0x00, 0x01, 0x02, 0x03]);
-    const ext = Buffer.alloc(4 + payload.length);
+    // Structurally valid RFC 9849 ECHClientHello `outer`:
+    //   type=0x00 | kdf_id=0x0001 | aead_id=0x0001 | config_id=0x42 |
+    //   enc_len=32 | enc(32B) | payload_len=16 | payload(16B)
+    const enc = Buffer.alloc(32, 0x11);
+    const encPayload = Buffer.alloc(16, 0x22);
+    const echBody = Buffer.alloc(1 + 2 + 2 + 1 + 2 + enc.length + 2 + encPayload.length);
+    let p = 0;
+    echBody[p++] = 0x00; // outer
+    echBody.writeUInt16BE(0x0001, p); // HKDF-SHA256
+    p += 2;
+    echBody.writeUInt16BE(0x0001, p); // AES-128-GCM
+    p += 2;
+    echBody[p++] = 0x42; // config_id
+    echBody.writeUInt16BE(enc.length, p);
+    p += 2;
+    enc.copy(echBody, p);
+    p += enc.length;
+    echBody.writeUInt16BE(encPayload.length, p);
+    p += 2;
+    encPayload.copy(echBody, p);
+
+    const ext = Buffer.alloc(4 + echBody.length);
     ext.writeUInt16BE(0xfe0d, 0); // encrypted_client_hello
-    ext.writeUInt16BE(payload.length, 2);
-    payload.copy(ext, 4);
+    ext.writeUInt16BE(echBody.length, 2);
+    echBody.copy(ext, 4);
+    extensions.push(ext);
+  }
+
+  if (options.includeMalformedEch) {
+    // Dummy 0-byte 0xfe0d extension attempting to bypass SNI enforcement
+    const ext = Buffer.alloc(4);
+    ext.writeUInt16BE(0xfe0d, 0);
+    ext.writeUInt16BE(0, 2);
     extensions.push(ext);
   }
 

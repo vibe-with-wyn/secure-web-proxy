@@ -180,12 +180,16 @@ describe('Timing-safe Basic auth', () => {
       ({ headers: hdr ? { 'proxy-authorization': hdr } : {} }) as unknown as http.IncomingMessage;
 
     const good = `Basic ${Buffer.from('alice:s3cr3t:with:colons').toString('base64')}`;
+    const goodTab = `Basic\t${Buffer.from('alice:s3cr3t:with:colons').toString('base64')}`;
     const badPass = `Basic ${Buffer.from('alice:wrong').toString('base64')}`;
     const badUser = `Basic ${Buffer.from('bob:s3cr3t:with:colons').toString('base64')}`;
+    const hugeHeader = `Basic ${'A'.repeat(5000)}`;
 
     assert.equal(auth.verify(makeReq(good)), true);
+    assert.equal(auth.verify(makeReq(goodTab)), true);
     assert.equal(auth.verify(makeReq(badPass)), false);
     assert.equal(auth.verify(makeReq(badUser)), false);
+    assert.equal(auth.verify(makeReq(hugeHeader)), false);
     assert.equal(auth.verify(makeReq('Bearer token')), false);
     assert.equal(auth.verify(makeReq()), false);
   });
@@ -344,12 +348,19 @@ describe('TLS ClientHello SNI & ECH parser', () => {
     });
   });
 
-  it('detects Encrypted ClientHello (0xfe0d) alongside outer SNI', () => {
-    const rec = buildClientHelloRecord({ sni: 'cloudflare-ech.com', includeEch: true });
-    assert.deepEqual(parseClientHello(rec), {
+  it('detects structurally valid RFC 9849 ECH (0xfe0d) and rejects forged/dummy 0xfe0d', () => {
+    const validEch = buildClientHelloRecord({ sni: 'cloudflare-ech.com', includeEch: true });
+    assert.deepEqual(parseClientHello(validEch), {
       status: 'ok',
       sni: 'cloudflare-ech.com',
       hasEch: true,
+    });
+
+    const forgedEch = buildClientHelloRecord({ sni: 'evil.test', includeMalformedEch: true });
+    assert.deepEqual(parseClientHello(forgedEch), {
+      status: 'ok',
+      sni: 'evil.test',
+      hasEch: false,
     });
   });
 

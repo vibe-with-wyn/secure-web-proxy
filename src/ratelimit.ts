@@ -17,14 +17,16 @@ interface Bucket {
 }
 
 /**
- * Layered connection and request rate limiter:
- *  1. Per-client token bucket (protects against connection storms)
- *  2. Global active tunnel cap (protects OS file descriptors)
- *  3. Per-client active concurrency cap
- *  4. Optional per-destination IP concurrency cap
+ * Layered connection and request rate limiter split into two phases:
+ *  Phase 1 (before Auth & DNS):
+ *    1. Per-client token bucket (stops credential brute-force & DoH floods)
+ *    2. Global active connection cap (protects OS file descriptors)
+ *    3. Per-client active concurrency cap
+ *  Phase 2 (after DNS resolution):
+ *    4. Optional per-destination IP concurrency cap
  *
- * Every acquired lease returns an idempotent `release()` function so double-close
- * events can never corrupt active counts.
+ * Every acquired lease returns an idempotent `release()` function so duplicate
+ * socket close events can never corrupt active counts.
  */
 export class RateLimiter {
   private activeGlobal = 0;
@@ -38,7 +40,11 @@ export class RateLimiter {
     this.now = opts.now ?? (() => Date.now());
   }
 
-  tryAcquire(clientIp: string, targetIp: string): AcquireResult {
+  /**
+   * Phase 1: enforces per-client token bucket + global cap + per-client concurrency cap.
+   * Call BEFORE Auth and BEFORE DNS resolution.
+   */
+  acquireClient(clientIp: string): AcquireResult {
     // 1. Per-client request rate limit (token bucket)
     if (this.opts.rateLimitPerMin > 0) {
       const check = this.consumeToken(clientIp);
@@ -63,18 +69,8 @@ export class RateLimiter {
       return { allowed: false, status: 429, reason: 'client_conn_limit' };
     }
 
-    // 4. Optional per-destination IP concurrency cap
-    const targetCur = this.targetConns.get(targetIp) ?? 0;
-    if (this.opts.maxConnsPerIp > 0 && targetCur >= this.opts.maxConnsPerIp) {
-      return { allowed: false, status: 429, reason: 'target_conn_limit' };
-    }
-
-    // Commit increments atomically
     this.activeGlobal += 1;
     this.clientConns.set(clientIp, clientCur + 1);
-    if (this.opts.maxConnsPerIp > 0) {
-      this.targetConns.set(targetIp, targetCur + 1);
-    }
 
     let released = false;
     const release = (): void => {
@@ -86,15 +82,62 @@ export class RateLimiter {
       const cc = (this.clientConns.get(clientIp) ?? 1) - 1;
       if (cc <= 0) this.clientConns.delete(clientIp);
       else this.clientConns.set(clientIp, cc);
-
-      if (this.opts.maxConnsPerIp > 0) {
-        const tc = (this.targetConns.get(targetIp) ?? 1) - 1;
-        if (tc <= 0) this.targetConns.delete(targetIp);
-        else this.targetConns.set(targetIp, tc);
-      }
     };
 
     return { allowed: true, release };
+  }
+
+  /**
+   * Phase 2: enforces optional per-destination IP concurrency cap after DNS resolution.
+   */
+  acquireTarget(targetIp: string): AcquireResult {
+    if (this.opts.maxConnsPerIp <= 0) {
+      return { allowed: true, release: () => {} };
+    }
+
+    const targetCur = this.targetConns.get(targetIp) ?? 0;
+    if (targetCur >= this.opts.maxConnsPerIp) {
+      return { allowed: false, status: 429, reason: 'target_conn_limit' };
+    }
+
+    this.targetConns.set(targetIp, targetCur + 1);
+
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+
+      const tc = (this.targetConns.get(targetIp) ?? 1) - 1;
+      if (tc <= 0) this.targetConns.delete(targetIp);
+      else this.targetConns.set(targetIp, tc);
+    };
+
+    return { allowed: true, release };
+  }
+
+  /**
+   * Convenience helper combining Phase 1 and Phase 2 atomically.
+   */
+  tryAcquire(clientIp: string, targetIp: string): AcquireResult {
+    const clientLease = this.acquireClient(clientIp);
+    if (!clientLease.allowed) return clientLease;
+
+    const targetLease = this.acquireTarget(targetIp);
+    if (!targetLease.allowed) {
+      clientLease.release();
+      return targetLease;
+    }
+
+    let released = false;
+    return {
+      allowed: true,
+      release: () => {
+        if (released) return;
+        released = true;
+        targetLease.release();
+        clientLease.release();
+      },
+    };
   }
 
   private consumeToken(clientIp: string): { allowed: boolean; retryAfterSec?: number } {
