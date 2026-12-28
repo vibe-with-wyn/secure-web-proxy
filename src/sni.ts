@@ -1,10 +1,11 @@
 /**
- * Passive TLS ClientHello parser (RFC 6066 / RFC 8446).
- * Extracts Server Name Indication (SNI, ext 0x0000) and detects Encrypted ClientHello
- * (ECH, ext 0xfe0d) without decrypting or modifying the TLS byte stream.
+ * Passive TLS ClientHello parser (RFC 6066 / RFC 8446 / RFC 9849 ECH).
+ * Extracts Server Name Indication (SNI, ext 0x0000) and structurally validates
+ * Encrypted ClientHello outer extensions (ECH, ext 0xfe0d) without decrypting
+ * or modifying the TLS byte stream.
  *
  * Handles TCP segmentation (including large post-quantum hybrid ClientHello packets
- * > 1460 bytes) and multi-record TLS handshake fragmentation up to MAX_INSPECT_BYTES.
+ * > 1460 bytes) and multi-record TLS handshake fragmentation up to MAX_SNI_INSPECT_BYTES.
  */
 
 export const MAX_SNI_INSPECT_BYTES = 16 * 1024 + 5;
@@ -20,10 +21,35 @@ export type ClientHelloResult =
   | { status: 'too_large' }
   | { status: 'ok'; sni: string | null; hasEch: boolean };
 
+/**
+ * Validates the wire structure of an RFC 9849 ECHClientHello `outer` extension:
+ *   type (1B == 0x00) | kdf_id (2B) | aead_id (2B) | config_id (1B) |
+ *   enc_len (2B) | enc (enc_len B) | payload_len (2B) | payload (payload_len B >= 1)
+ *
+ * Prevents trivial bypasses using empty or garbage 0xfe0d extensions.
+ */
+function isValidOuterEchExtension(buf: Buffer, start: number, extLen: number): boolean {
+  if (extLen < 11) return false; // 1 + 2 + 2 + 1 + 2 + 0 + 2 + >=1
+  const end = start + extLen;
+  if (buf[start] !== 0x00) return false; // ECHClientHelloType.outer = 0
+
+  const kdfId = buf.readUInt16BE(start + 1);
+  const aeadId = buf.readUInt16BE(start + 3);
+  if (kdfId === 0 || aeadId === 0) return false;
+
+  const encLen = buf.readUInt16BE(start + 6);
+  const payloadLenOffset = start + 8 + encLen;
+  if (payloadLenOffset + 2 > end) return false;
+
+  const payloadLen = buf.readUInt16BE(payloadLenOffset);
+  if (payloadLen < 1) return false;
+
+  return payloadLenOffset + 2 + payloadLen === end;
+}
+
 export function parseClientHello(buf: Buffer): ClientHelloResult {
   if (buf.length === 0) return { status: 'need_more' };
   if (buf[0] !== TLS_RECORD_HANDSHAKE) return { status: 'not_tls' };
-  if (buf.length > MAX_SNI_INSPECT_BYTES) return { status: 'too_large' };
   if (buf.length < 5) return { status: 'need_more' };
 
   // Validate legacy TLS record version (0x0300..0x0304)
@@ -132,6 +158,7 @@ export function parseClientHello(buf: Buffer): ClientHelloResult {
 
   const extEnd = pos + extensionsLen;
   let sni: string | null = null;
+  let sawSniExt = false;
   let hasEch = false;
 
   while (pos + 4 <= extEnd) {
@@ -141,6 +168,9 @@ export function parseClientHello(buf: Buffer): ClientHelloResult {
     if (pos + extLen > extEnd) return { status: 'not_tls' };
 
     if (extType === EXT_SERVER_NAME && extLen >= 2) {
+      if (sawSniExt) return { status: 'not_tls' }; // reject duplicate SNI extension (parser differential)
+      sawSniExt = true;
+
       const listLen = hs.readUInt16BE(pos);
       let sPos = pos + 2;
       const sEnd = Math.min(pos + extLen, sPos + listLen);
@@ -150,17 +180,20 @@ export function parseClientHello(buf: Buffer): ClientHelloResult {
         sPos += 3;
         if (sPos + nameLen > sEnd) break;
         if (nameType === 0 && nameLen > 0) {
-          sni = hs
-            .subarray(sPos, sPos + nameLen)
-            .toString('ascii')
-            .toLowerCase()
-            .replace(/\.$/, '');
+          const rawBytes = hs.subarray(sPos, sPos + nameLen);
+          // Reject non-ASCII high-bit bytes (Buffer.toString('ascii') silently strips bit 7)
+          for (let i = 0; i < rawBytes.length; i++) {
+            if (rawBytes[i] > 0x7f || rawBytes[i] < 0x20) return { status: 'not_tls' };
+          }
+          sni = rawBytes.toString('latin1').toLowerCase().replace(/\.$/, '');
           break;
         }
         sPos += nameLen;
       }
     } else if (extType === EXT_ECH) {
-      hasEch = true;
+      if (isValidOuterEchExtension(hs, pos, extLen)) {
+        hasEch = true;
+      }
     }
 
     pos += extLen;

@@ -9,10 +9,12 @@ This proxy is a single-process Node.js egress gateway designed for small to medi
 ```text
 [Client / App] --TLS--> [Proxy (CONNECT)] --RFC 8484 DoH--> [DoH Resolver]
                                │
-                               ├─ Auth (RFC 7617, SHA-256 timingSafeEqual)
+                               ├─ Pre-CONNECT timeouts (10s headers/TLS, maxConnections)
+                               ├─ Phase-1 rate limits (token bucket + global/client caps)
+                               ├─ Auth (RFC 7617, 4 KB cap, SHA-256 timingSafeEqual)
                                ├─ Authority parser (RFC 9110 §9.3.6) + Port/Domain ACL
                                ├─ Numeric RFC 6890 IPv4/IPv6 SSRF guard (validate-all)
-                               ├─ Layered limits (global + per-client bucket/concurrency)
+                               ├─ Phase-2 per-destination IP concurrency cap
                                ├─ Pinned-IP dialer with multi-IP failover
                                ├─ Optional passive TLS ClientHello SNI + ECH inspector
                                │
@@ -44,6 +46,8 @@ With `STRICT_AUTHORITY=1`, the parser requires explicit `host:port` authority-fo
 
 Successful tunnel handshakes write `HTTP/1.1 200 Connection Established\r\n\r\n` with no `Content-Length` or `Transfer-Encoding` headers. After writing `200`, the handler never injects HTTP error text (such as `502 Bad Gateway`) into the encrypted byte stream. Error listeners attach to `clientSocket` before any `await`, so early client disconnects during DNS lookup cannot crash the process.
 
+Pre-`CONNECT` and idle HTTP sockets use tight bounds against Slowloris and file-descriptor exhaustion: `headersTimeout` of `10s`, `requestTimeout` of `15s`, `keepAliveTimeout` of `5s`, TLS `handshakeTimeout` of `10s` with `minVersion: 'TLSv1.2'`, `maxConnections` capped at `max(MAX_GLOBAL_CONNS * 2, MAX_GLOBAL_CONNS + 100)`, a `4096`-byte cap on `Proxy-Authorization` headers, and a `2s` flush deadline on rejected sockets.
+
 ### 2. RFC 6890 SSRF defense and IP pinning
 
 IPs are parsed into unsigned 32-bit integers (IPv4) or 128-bit `BigInt` values (IPv6) instead of matched with string prefixes. IPv6 zone identifiers (`%eth0`) are rejected.
@@ -65,17 +69,18 @@ DNS resolution always fails closed: empty or failed lookups return `502 Bad Gate
 When `SNI_MODE` is `warn` or `enforce` for domain targets:
 
 - Initial client bytes (including any pipelined `head`) buffer up to `16 KB + 5` bytes across TCP segments and multi-record TLS handshakes, covering large post-quantum hybrid `ClientHello` packets (`X25519MLKEM768`).
-- The parser extracts extension `0x0000` (`server_name`) and detects extension `0xfe0d` (`encrypted_client_hello`).
-- If `ECH` is present, `ECH_POLICY` (`allow`, `warn`, or `reject`) decides what happens instead of rejecting the CDN's generic outer SNI by mistake.
+- The parser extracts extension `0x0000` (`server_name`), rejects duplicate `server_name` extensions or non-ASCII SNI bytes, and structurally validates extension `0xfe0d` (`encrypted_client_hello`) against the RFC 9849 `ECHClientHello` `outer` wire format so empty or forged `0xfe0d` extensions cannot bypass SNI checks.
+- Exact SNI matches (`sni === connectHost`) pass first, allowing normal Chrome and Firefox GREASE `0xfe0d` handshakes even under `ECH_POLICY=reject`.
+- When SNI does not match and a structurally valid `ECH` outer extension is present, `ECH_POLICY` (`allow`, `warn`, or `reject`) decides whether to allow or drop the tunnel.
 - When allowed, the exact original buffered bytes go straight to upstream before switching to the raw relay.
 
 ### 5. Relay lifecycle, half-closure, and rate limiting
 
 The relay manages backpressure explicitly with `.pause()` and `.resume()`, enables `allowHalfOpen` on established tunnel sockets, and propagates `'end'` via `.end()` so one-sided upload closes do not truncate trailing responses.
 
-Traffic caps combine `MAX_GLOBAL_CONNS` (`503`), a per-client token bucket (`RATE_LIMIT_PER_MIN` and `RATE_LIMIT_BURST`, returning `429` with `Retry-After`), `MAX_CONNS_PER_CLIENT` (`429`), and optional `MAX_CONNS_PER_IP` (`429`). Each acquired lease returns an idempotent `release()` function so duplicate close events cannot corrupt active counts.
+Traffic caps run in two phases. Before auth and DNS, the proxy checks the per-client token bucket (`RATE_LIMIT_PER_MIN` and `RATE_LIMIT_BURST`, returning `429` with `Retry-After`), `MAX_GLOBAL_CONNS` (`503`), and `MAX_CONNS_PER_CLIENT` (`429`). After DNS resolution, it checks the optional `MAX_CONNS_PER_IP` (`429`) cap. Each acquired lease returns an idempotent `release()` function so duplicate close events cannot corrupt active counts.
 
-On `SIGINT` or `SIGTERM`, `/ready` returns `503`, new `CONNECT` requests receive `503`, idle keep-alive connections close right away, and active tunnels get up to `SHUTDOWN_TIMEOUT_MS` to finish.
+On `SIGINT` or `SIGTERM`, `/ready` returns `503`, new `CONNECT` requests receive `503`, idle keep-alive connections close when no tunnels are active, and active tunnels get up to `SHUTDOWN_TIMEOUT_MS` to finish.
 
 ## Threat model
 

@@ -30,6 +30,12 @@ export interface ProxyInstance {
   address(): AddressInfo | null;
 }
 
+const REJECT_FLUSH_TIMEOUT_MS = 2_000;
+const PRE_CONNECT_HEADERS_TIMEOUT_MS = 10_000;
+const PRE_CONNECT_REQUEST_TIMEOUT_MS = 15_000;
+const PRE_CONNECT_KEEPALIVE_TIMEOUT_MS = 5_000;
+const TLS_HANDSHAKE_TIMEOUT_MS = 10_000;
+
 function writeHttpError(
   socket: net.Socket,
   status: number,
@@ -43,9 +49,17 @@ function writeHttpError(
   }
   raw += '\r\n';
   try {
-    socket.once('finish', () => {
+    const flushTimer = setTimeout(() => {
       if (!socket.destroyed) socket.destroy();
-    });
+    }, REJECT_FLUSH_TIMEOUT_MS);
+    flushTimer.unref();
+
+    const cleanup = () => {
+      clearTimeout(flushTimer);
+      if (!socket.destroyed) socket.destroy();
+    };
+    socket.once('finish', cleanup);
+    socket.once('close', () => clearTimeout(flushTimer));
     socket.end(raw);
   } catch {
     socket.destroy();
@@ -189,18 +203,42 @@ export function createProxyServer(
         {
           key: fs.readFileSync(config.tls.keyPath),
           cert: fs.readFileSync(config.tls.certPath),
+          handshakeTimeout: TLS_HANDSHAKE_TIMEOUT_MS,
+          minVersion: 'TLSv1.2',
         },
         requestHandler
       )
     : http.createServer(requestHandler);
 
-  server.on('clientError', (err: Error, socket) => {
-    logger.debug('client_http_error', { error: err.message });
-    if (socket.writable && !socket.destroyed) {
-      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-    } else {
-      socket.destroy();
+  // Harden pre-CONNECT and idle HTTP sockets against Slowloris / FD exhaustion
+  server.headersTimeout = PRE_CONNECT_HEADERS_TIMEOUT_MS;
+  server.requestTimeout = PRE_CONNECT_REQUEST_TIMEOUT_MS;
+  server.keepAliveTimeout = PRE_CONNECT_KEEPALIVE_TIMEOUT_MS;
+  server.maxConnections = Math.max(config.maxGlobalConns * 2, config.maxGlobalConns + 100);
+
+  if (config.tls) {
+    (server as https.Server).on('tlsClientError', (err: Error, tlsSocket) => {
+      logger.debug('tls_client_error', { error: err.message });
+      if (!tlsSocket.destroyed) tlsSocket.destroy();
+    });
+  }
+
+  server.on('clientError', (err: NodeJS.ErrnoException, socket) => {
+    logger.debug('client_http_error', { error: err.message, code: err.code });
+    if (err.code === 'ECONNRESET' || !socket.writable || socket.destroyed) {
+      if (!socket.destroyed) socket.destroy();
+      return;
     }
+    const flushTimer = setTimeout(() => {
+      if (!socket.destroyed) socket.destroy();
+    }, REJECT_FLUSH_TIMEOUT_MS);
+    flushTimer.unref();
+    socket.once('finish', () => {
+      clearTimeout(flushTimer);
+      if (!socket.destroyed) socket.destroy();
+    });
+    socket.once('close', () => clearTimeout(flushTimer));
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   });
 
   server.on('connect', async (req: http.IncomingMessage, clientSocket: net.Socket, head: Buffer) => {
@@ -219,6 +257,13 @@ export function createProxyServer(
       clientGone = true;
     });
 
+    let releaseClientLease: (() => void) | null = null;
+    let releaseTargetLease: (() => void) | null = null;
+    const releaseAllLeases = () => {
+      releaseTargetLease?.();
+      releaseClientLease?.();
+    };
+
     const rejectHandshake = (
       status: number,
       reasonText: string,
@@ -226,11 +271,12 @@ export function createProxyServer(
       detail: string,
       extraHeaders: Record<string, string> = {}
     ) => {
+      releaseAllLeases();
       metrics.recordOutcome(outcome);
       logger.info('connect_rejected', {
         id,
         clientIp,
-        authority: rawAuthority,
+        authority: rawAuthority.slice(0, 300),
         status,
         outcome,
         detail,
@@ -245,7 +291,25 @@ export function createProxyServer(
       return;
     }
 
-    // 2. Timing-safe Basic authentication (RFC 7617)
+    // 2. Phase-1 rate limiting BEFORE Auth & DNS (stops credential brute-force and DoH floods)
+    const clientLease = rateLimiter.acquireClient(clientIp);
+    if (!clientLease.allowed) {
+      const extra: Record<string, string> = {};
+      if (clientLease.retryAfterSec !== undefined) {
+        extra['Retry-After'] = String(clientLease.retryAfterSec);
+      }
+      rejectHandshake(
+        clientLease.status,
+        clientLease.status === 429 ? 'Too Many Requests' : 'Service Unavailable',
+        'rate_limited',
+        clientLease.reason,
+        extra
+      );
+      return;
+    }
+    releaseClientLease = clientLease.release;
+
+    // 3. Timing-safe Basic authentication (RFC 7617)
     if (!authenticator.verify(req)) {
       rejectHandshake(407, 'Proxy Authentication Required', 'auth_failed', 'invalid_credentials', {
         'Proxy-Authenticate': 'Basic realm="Secure Web Proxy"',
@@ -253,21 +317,21 @@ export function createProxyServer(
       return;
     }
 
-    // 3. Strict RFC 9110 §9.3.6 authority-form parsing
+    // 4. Strict RFC 9110 §9.3.6 authority-form parsing
     const parsed = parseConnectAuthority(rawAuthority, config.strictAuthority);
     if (!parsed) {
       rejectHandshake(400, 'Bad Request', 'bad_request', 'invalid_authority');
       return;
     }
 
-    // 4. Destination ACLs (port allowlist + normalized domain allow/deny)
+    // 5. Destination ACLs (port allowlist + normalized domain allow/deny)
     const policy = evaluateDestinationPolicy(parsed, config);
     if (!policy.allowed) {
       rejectHandshake(policy.status, 'Forbidden', 'policy_blocked', policy.reason);
       return;
     }
 
-    // 5. Resolve host BEFORE connecting (DoH or system DNS) and fail closed on empty/error
+    // 6. Resolve host BEFORE connecting (DoH or system DNS) and fail closed on empty/error
     let resolvedIps: string[];
     try {
       const res = await resolver.resolve(parsed.host);
@@ -292,7 +356,10 @@ export function createProxyServer(
       return;
     }
 
-    if (clientGone || clientSocket.destroyed) return;
+    if (clientGone || clientSocket.destroyed) {
+      releaseAllLeases();
+      return;
+    }
 
     // Fail closed: NEVER call net.connect({ host: null })
     if (resolvedIps.length === 0) {
@@ -300,7 +367,7 @@ export function createProxyServer(
       return;
     }
 
-    // 6. RFC 6890 SSRF defense: reject if ANY resolved IP is non-globally-reachable
+    // 7. RFC 6890 SSRF defense: reject if ANY resolved IP is non-globally-reachable
     for (const ip of resolvedIps) {
       const check = classifyIp(ip, config.blockPrivate);
       if (check.blocked) {
@@ -314,25 +381,21 @@ export function createProxyServer(
       }
     }
 
-    // 7. Layered rate limiting & concurrency caps
+    // 8. Phase-2 per-destination IP concurrency cap
     const primaryIp = resolvedIps[0];
-    const lease = rateLimiter.tryAcquire(clientIp, primaryIp);
-    if (!lease.allowed) {
-      const extra: Record<string, string> = {};
-      if (lease.retryAfterSec !== undefined) {
-        extra['Retry-After'] = String(lease.retryAfterSec);
-      }
+    const targetLease = rateLimiter.acquireTarget(primaryIp);
+    if (!targetLease.allowed) {
       rejectHandshake(
-        lease.status,
-        lease.status === 429 ? 'Too Many Requests' : 'Service Unavailable',
+        targetLease.status,
+        'Too Many Requests',
         'rate_limited',
-        lease.reason,
-        extra
+        targetLease.reason
       );
       return;
     }
+    releaseTargetLease = targetLease.release;
 
-    // 8. Dial pinned verified IP(s) with multi-IP failover
+    // 9. Dial pinned verified IP(s) with multi-IP failover
     let upstream: net.Socket;
     let connectedIp: string;
     try {
@@ -345,7 +408,6 @@ export function createProxyServer(
       upstream = conn.socket;
       connectedIp = conn.ip;
     } catch (err) {
-      lease.release();
       if (!clientGone && !clientSocket.destroyed) {
         rejectHandshake(
           502,
@@ -353,7 +415,15 @@ export function createProxyServer(
           'upstream_failed',
           err instanceof Error ? err.message : 'connect_failed'
         );
+      } else {
+        releaseAllLeases();
       }
+      return;
+    }
+
+    if (clientGone || clientSocket.destroyed || shuttingDown) {
+      upstream.destroy();
+      releaseAllLeases();
       return;
     }
 
@@ -378,7 +448,7 @@ export function createProxyServer(
       finalized = true;
 
       activeTunnels.delete(forceClose);
-      lease.release();
+      releaseAllLeases();
       metrics.decActiveTunnels();
       metrics.recordBytes(bytesC2U, bytesU2C);
       metrics.recordOutcome(outcome);
@@ -550,7 +620,16 @@ export function createProxyServer(
           return;
         }
 
-        // Valid TLS ClientHello parsed
+        // Valid TLS ClientHello parsed.
+        // 1. Check exact SNI match FIRST so Chrome/Firefox GREASE 0xfe0d passes even under ECH_POLICY=reject.
+        if (res.sni !== null && res.sni === parsed.host) {
+          metrics.recordSni('match');
+          sniNote = res.hasEch ? 'match(grease_ech)' : 'match';
+          finishInspection(true);
+          return;
+        }
+
+        // 2. Mismatched or missing SNI alongside a structurally valid RFC 9849 ECH outer extension.
         if (res.hasEch) {
           if (config.echPolicy === 'reject') {
             metrics.recordSni('ech_rejected');
@@ -571,6 +650,7 @@ export function createProxyServer(
           return;
         }
 
+        // 3. Missing SNI with no valid ECH
         if (res.sni === null) {
           metrics.recordSni('missing');
           sniNote = 'missing';
@@ -578,14 +658,7 @@ export function createProxyServer(
           return;
         }
 
-        if (res.sni === parsed.host) {
-          metrics.recordSni('match');
-          sniNote = 'match';
-          finishInspection(true);
-          return;
-        }
-
-        // SNI does not match CONNECT authority (potential domain fronting)
+        // 4. SNI does not match CONNECT authority (includes forged/dummy 0xfe0d bypass attempts)
         metrics.recordSni('mismatch');
         sniNote = `mismatch(${res.sni})`;
         logger.info('sni_mismatch', {

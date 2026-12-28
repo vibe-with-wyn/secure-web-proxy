@@ -39,7 +39,7 @@ Where it stops:
 
 ## How a request flows
 
-1. Auth and rate limits run first. Bad credentials get `407`; floods get `429` or `503`.
+1. Client rate limits (token bucket, global cap, per-client concurrency) and Basic auth run first. Floods get `429` or `503`; bad credentials get `407`.
 2. The authority parser requires `host:port`, strips a single trailing dot, rejects obfuscated IPs and userinfo tricks (`good.com@127.0.0.1`), and checks `ALLOWED_PORTS` plus `ALLOW_DOMAINS`/`DENY_DOMAINS`.
 3. The resolver queries `A` and `AAAA` in parallel over RFC 8484 DoH (or system DNS when `DOH_ENABLED=0`). Failed or empty lookups return `502`.
 4. Every returned IP is checked numerically against RFC 6890. If any IP is non-global, the request gets `403`.

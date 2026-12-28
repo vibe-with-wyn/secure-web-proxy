@@ -76,8 +76,10 @@ function readQueryName(query: Buffer): string {
 
 async function startMockDohServer(
   records: Record<string, string[]>
-): Promise<{ url: string; close: () => Promise<void> }> {
+): Promise<{ url: string; getQueryCount: () => number; close: () => Promise<void> }> {
+  let queryCount = 0;
   const srv = http.createServer((req, res) => {
+    queryCount += 1;
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
@@ -94,6 +96,7 @@ async function startMockDohServer(
   const port = (srv.address() as AddressInfo).port;
   return {
     url: `http://127.0.0.1:${port}/dns-query`,
+    getQueryCount: () => queryCount,
     close: () => new Promise<void>((resolve) => srv.close(() => resolve())),
   };
 }
@@ -454,7 +457,7 @@ describe('Proxy end-to-end integration tests (offline)', () => {
       });
       assert.equal(upstreamReceivedBytes, prevBytes, 'mismatched ClientHello must not reach upstream');
 
-      // 3. ECH ClientHello (outer SNI != CONNECT host, but 0xfe0d present) -> allowed under ECH_POLICY=allow
+      // 3. Real ECH ClientHello (valid RFC 9849 outer + outer SNI != CONNECT host) -> allowed under ECH_POLICY=allow
       const echHello = buildClientHelloRecord({ sni: 'cloudflare-ech.com', includeEch: true });
       const r3 = await sendRawConnect(port, `allowed.test:${upPort}`);
       const reply3 = await new Promise<string>((resolve) => {
@@ -464,6 +467,21 @@ describe('Proxy end-to-end integration tests (offline)', () => {
         r3.socket.write(echHello);
       });
       assert.equal(reply3, 'SERVER_HELLO_OK');
+
+      // 4. Forged/dummy 0xfe0d bypass attempt with mismatched SNI -> BLOCKED even under ECH_POLICY=allow!
+      const bytesBeforeBypass = upstreamReceivedBytes;
+      const forgedHello = buildClientHelloRecord({ sni: 'evil.test', includeMalformedEch: true });
+      const r4 = await sendRawConnect(port, `allowed.test:${upPort}`);
+      await new Promise<void>((resolve) => {
+        r4.socket.on('close', () => resolve());
+        r4.socket.on('error', () => {});
+        r4.socket.write(forgedHello);
+      });
+      assert.equal(
+        upstreamReceivedBytes,
+        bytesBeforeBypass,
+        'forged 0xfe0d extension must NOT bypass SNI_MODE=enforce'
+      );
     } finally {
       await proxy.stop();
       await doh.close();
@@ -525,13 +543,14 @@ describe('Proxy end-to-end integration tests (offline)', () => {
     }
   });
 
-  it('rejects ECH under ECH_POLICY=reject and drains cleanly on graceful shutdown', async () => {
+  it('rejects ECH mismatch under ECH_POLICY=reject, allows GREASE ECH on matching SNI, and drains cleanly', async () => {
     let upstreamHits = 0;
     const holdSockets: net.Socket[] = [];
     const upstream = net.createServer((s) => {
       holdSockets.push(s);
       s.on('data', () => {
         upstreamHits += 1;
+        s.end('GREASE_OK');
       });
     });
     await new Promise<void>((r) => upstream.listen(0, '127.0.0.1', r));
@@ -557,16 +576,29 @@ describe('Proxy end-to-end integration tests (offline)', () => {
     const { port } = await proxy.start();
 
     try {
-      const echHello = buildClientHelloRecord({ sni: 'cloudflare-ech.com', includeEch: true });
+      // 1. Real ECH with mismatched outer SNI -> blocked under ECH_POLICY=reject
+      const echMismatch = buildClientHelloRecord({ sni: 'cloudflare-ech.com', includeEch: true });
       const res = await sendRawConnect(port, `ech-reject.test:${upPort}`);
       await new Promise<void>((resolve) => {
         res.socket.on('close', () => resolve());
         res.socket.on('error', () => {});
-        res.socket.write(echHello);
+        res.socket.write(echMismatch);
       });
-      assert.equal(upstreamHits, 0, 'ECH payload must be blocked under ECH_POLICY=reject');
+      assert.equal(upstreamHits, 0, 'ECH mismatch must be blocked under ECH_POLICY=reject');
 
-      // Open an active tunnel, initiate stop(), verify graceful force-close completes promptly
+      // 2. Chrome/Firefox GREASE 0xfe0d with MATCHING plaintext SNI -> allowed even under ECH_POLICY=reject!
+      const greaseMatch = buildClientHelloRecord({ sni: 'ech-reject.test', includeEch: true });
+      const resGrease = await sendRawConnect(port, `ech-reject.test:${upPort}`);
+      const greaseReply = await new Promise<string>((resolve) => {
+        const parts: Buffer[] = [];
+        resGrease.socket.on('data', (d) => parts.push(d));
+        resGrease.socket.on('end', () => resolve(Buffer.concat(parts).toString('utf8')));
+        resGrease.socket.write(greaseMatch);
+      });
+      assert.equal(greaseReply, 'GREASE_OK');
+      assert.equal(upstreamHits, 1);
+
+      // 3. Open an active tunnel, initiate stop(), verify graceful force-close completes promptly
       const live = await sendRawConnect(port, `127.0.0.1:${upPort}`);
       assert.match(live.statusLine, /^HTTP\/1\.1 200 /);
       const stopStart = Date.now();
@@ -577,6 +609,122 @@ describe('Proxy end-to-end integration tests (offline)', () => {
       for (const s of holdSockets) s.destroy();
       await doh.close();
       await new Promise<void>((r) => upstream.close(() => r()));
+    }
+  });
+
+  it('enforces rate limits BEFORE Auth and BEFORE DoH (stops brute-force & DoH amplification)', async () => {
+    const doh = await startMockDohServer({});
+    const config = loadConfig(
+      {
+        PORT: '0',
+        PROXY_USER: 'admin',
+        PROXY_PASS: 'secret',
+        DOH_ENABLED: '1',
+        DOH_URL: doh.url,
+        DOH_FORMAT: 'wire',
+        ALLOWED_PORTS: '443',
+        RATE_LIMIT_PER_MIN: '60',
+        RATE_LIMIT_BURST: '2',
+        LOG_LEVEL: 'silent',
+      },
+      { checkTlsFiles: false }
+    );
+    const proxy = createProxyServer(config);
+    const { port } = await proxy.start();
+
+    try {
+      // 1. Unauthenticated brute-force flood: first 2 get 407, 3rd gets 429 + Retry-After before Auth
+      const a1 = await sendRawConnect(port, 'example.com:443');
+      a1.socket.destroy();
+      const a2 = await sendRawConnect(port, 'example.com:443');
+      a2.socket.destroy();
+      const a3 = await sendRawConnect(port, 'example.com:443');
+      a3.socket.destroy();
+
+      assert.match(a1.statusLine, /^HTTP\/1\.1 407 /);
+      assert.match(a2.statusLine, /^HTTP\/1\.1 407 /);
+      assert.match(a3.statusLine, /^HTTP\/1\.1 429 /);
+      assert.match(a3.headers, /Retry-After:\s*\d+/i);
+      assert.equal(doh.getQueryCount(), 0, 'unauthenticated flood must never trigger DoH');
+      assert.equal(proxy.rateLimiter.getStats().activeGlobal, 0, 'rejected handshakes must release client lease');
+    } finally {
+      await proxy.stop();
+      await doh.close();
+    }
+
+    // 2. Authenticated NXDOMAIN flood: rate limiter stops requests BEFORE DoH amplification
+    const doh2 = await startMockDohServer({});
+    const config2 = loadConfig(
+      {
+        PORT: '0',
+        PROXY_USER: 'admin',
+        PROXY_PASS: 'secret',
+        DOH_ENABLED: '1',
+        DOH_URL: doh2.url,
+        DOH_FORMAT: 'wire',
+        ALLOWED_PORTS: '443',
+        RATE_LIMIT_PER_MIN: '60',
+        RATE_LIMIT_BURST: '2',
+        LOG_LEVEL: 'silent',
+      },
+      { checkTlsFiles: false }
+    );
+    const proxy2 = createProxyServer(config2);
+    const { port: port2 } = await proxy2.start();
+    const authHdr = { 'Proxy-Authorization': `Basic ${Buffer.from('admin:secret').toString('base64')}` };
+
+    try {
+      const n1 = await sendRawConnect(port2, 'rand-1.invalid:443', authHdr);
+      n1.socket.destroy();
+      const n2 = await sendRawConnect(port2, 'rand-2.invalid:443', authHdr);
+      n2.socket.destroy();
+      const queriesAfterTwo = doh2.getQueryCount();
+      assert.ok(queriesAfterTwo > 0);
+
+      const n3 = await sendRawConnect(port2, 'rand-3.invalid:443', authHdr);
+      n3.socket.destroy();
+      const n4 = await sendRawConnect(port2, 'rand-4.invalid:443', authHdr);
+      n4.socket.destroy();
+
+      assert.match(n1.statusLine, /^HTTP\/1\.1 502 /);
+      assert.match(n2.statusLine, /^HTTP\/1\.1 502 /);
+      assert.match(n3.statusLine, /^HTTP\/1\.1 429 /);
+      assert.match(n4.statusLine, /^HTTP\/1\.1 429 /);
+      assert.equal(doh2.getQueryCount(), queriesAfterTwo, 'rate-limited requests must not hit DoH');
+      assert.equal(proxy2.rateLimiter.getStats().activeGlobal, 0);
+    } finally {
+      await proxy2.stop();
+      await doh2.close();
+    }
+  });
+
+  it('hardens pre-CONNECT server timeouts, maxConnections, and malformed HTTP clientError', async () => {
+    const config = loadConfig(
+      { PORT: '0', MAX_GLOBAL_CONNS: '50', LOG_LEVEL: 'silent' },
+      { checkTlsFiles: false }
+    );
+    const proxy = createProxyServer(config);
+    const { port } = await proxy.start();
+
+    try {
+      assert.equal(proxy.server.headersTimeout, 10_000);
+      assert.equal(proxy.server.requestTimeout, 15_000);
+      assert.equal(proxy.server.keepAliveTimeout, 5_000);
+      assert.equal(proxy.server.maxConnections, 150);
+
+      // Send malformed raw HTTP and verify 400 Bad Request + clean socket closure
+      const rawResp = await new Promise<string>((resolve, reject) => {
+        const s = net.connect({ host: '127.0.0.1', port }, () => {
+          s.write('GARBAGE BAD REQUEST\r\n\r\n');
+        });
+        let data = '';
+        s.on('data', (d) => (data += d.toString('utf8')));
+        s.on('close', () => resolve(data));
+        s.on('error', reject);
+      });
+      assert.match(rawResp, /^HTTP\/1\.1 400 Bad Request/);
+    } finally {
+      await proxy.stop();
     }
   });
 });
